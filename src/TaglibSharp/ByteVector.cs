@@ -29,7 +29,9 @@
 //
 
 using System;
+using System.Buffers;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -80,6 +82,11 @@ namespace TagLib
 	public class ByteVector : IList<byte>, IComparable<ByteVector>
 	{
 		#region Private Static Fields
+
+		/// <summary>
+		///    Cached encoders for better performance.
+		/// </summary>
+		static readonly ConcurrentDictionary<StringType, Encoding> encoding_cache = new();
 
 		/// <summary>
 		///    Contains values to use in CRC calculation.
@@ -949,6 +956,42 @@ namespace TagLib
 
 			if (data != null)
 				this.data.AddRange (data);
+		}
+
+		/// <summary>
+		///    Adds a portion of a byte array to the current instance.
+		/// </summary>
+		/// <param name="data">
+		///    A byte array containing bytes to add to the
+		///    current instance.
+		/// </param>
+		/// <param name="length">
+		///    A <see cref="int" /> specifying the number of bytes from
+		///    <paramref name="data" /> to add.
+		/// </param>
+		/// <exception cref="ArgumentNullException">
+		///    <paramref name="data" /> is <see langword="null" />.
+		/// </exception>
+		/// <exception cref="NotSupportedException">
+		///    The current instance is read-only.
+		/// </exception>
+		public void Add (byte[] data, int length)
+		{
+			if (IsReadOnly)
+				throw new NotSupportedException ("Cannot edit readonly objects.");
+
+			if (data == null)
+				throw new ArgumentNullException (nameof (data));
+
+			if (length <= 0)
+				return;
+
+			if (length > data.Length)
+				length = data.Length;
+
+			// Use efficient span-based copying when possible
+			var span = new ReadOnlySpan<byte>(data, 0, length);
+			this.data.AddRange(span.ToArray());
 		}
 
 		/// <summary>
@@ -2476,24 +2519,36 @@ namespace TagLib
 
 				if (bom[0] == 0xFF && bom[1] == 0xFE)
 					return last_utf16_encoding =
-						Encoding.Unicode;
+						encoding_cache.GetOrAdd(StringType.UTF16LE, _ => Encoding.Unicode);
 
 				if (bom[1] == 0xFF && bom[0] == 0xFE)
 					return last_utf16_encoding =
-						Encoding.BigEndianUnicode;
+						encoding_cache.GetOrAdd(StringType.UTF16BE, _ => Encoding.BigEndianUnicode);
 
 				return last_utf16_encoding;
 
 			case StringType.UTF16BE:
-				return Encoding.BigEndianUnicode;
+				return encoding_cache.GetOrAdd(type, _ => Encoding.BigEndianUnicode);
 
 			case StringType.UTF8:
-				return Encoding.UTF8;
+				return encoding_cache.GetOrAdd(type, _ => Encoding.UTF8);
 
 			case StringType.UTF16LE:
-				return Encoding.Unicode;
+				return encoding_cache.GetOrAdd(type, _ => Encoding.Unicode);
 			}
 
+			// For Latin1, use cached version or fallback
+			return encoding_cache.GetOrAdd(StringType.Latin1, _ => GetLatin1EncodingCached());
+		}
+		
+		/// <summary>
+		///    Gets a cached Latin-1 encoding with fallback.
+		/// </summary>
+		/// <returns>
+		///    A <see cref="Encoding"/> object.
+		/// </returns>
+		static Encoding GetLatin1EncodingCached()
+		{
 			if (use_broken_latin1)
 				return Encoding.Default;
 

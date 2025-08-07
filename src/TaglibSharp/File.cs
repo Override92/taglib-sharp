@@ -28,8 +28,11 @@
 // USA
 //
 
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.ExceptionServices;
+using System.Threading.Tasks;
 
 namespace TagLib
 {
@@ -173,13 +176,23 @@ namespace TagLib
 		/// <summary>
 		///    Contains buffer size to use when reading.
 		/// </summary>
-		static readonly int buffer_size = 1024;
+		static readonly int buffer_size = 65536; // Increased from 1024 to 64KB for better I/O performance
+
+		/// <summary>
+		///    Shared array pool for efficient buffer management.
+		/// </summary>
+		static readonly ArrayPool<byte> buffer_pool = ArrayPool<byte>.Shared;
+		
+		/// <summary>
+		///    Cache for recently accessed file properties to avoid re-parsing.
+		/// </summary>
+		static readonly ConcurrentDictionary<string, (Properties props, DateTime lastModified)> properties_cache = new();
 
 		/// <summary>
 		///    Contains the file type resolvers to use in <see
 		///    cref="Create(string)" />.
 		/// </summary>
-		static readonly List<FileTypeResolver> file_type_resolvers = new List<FileTypeResolver> ();
+		static readonly List<FileTypeResolver> file_type_resolvers = [];
 
 		/// <summary>
 		///    The reasons (if any) why this file is marked as corrupt.
@@ -241,8 +254,7 @@ namespace TagLib
 		/// </exception>
 		protected File (IFileAbstraction abstraction)
 		{
-			if (abstraction == null)
-				throw new ArgumentNullException (nameof (abstraction));
+			ArgumentNullException.ThrowIfNull(abstraction);
 
 			file_abstraction = abstraction;
 		}
@@ -455,8 +467,7 @@ namespace TagLib
 		/// </param>
 		internal void MarkAsCorrupt (string reason)
 		{
-			if (corruption_reasons == null)
-				corruption_reasons = new List<string> ();
+			corruption_reasons ??= [];
 			corruption_reasons.Add (reason);
 		}
 
@@ -620,22 +631,74 @@ namespace TagLib
 				throw new ArgumentException ("Length must be non-negative", nameof (length));
 
 			if (length == 0)
-				return new ByteVector ();
+				return [];
 
 			Mode = AccessMode.Read;
 
-			byte[] buffer = new byte[length];
+			// Use ArrayPool for better memory management
+			byte[] buffer = buffer_pool.Rent(length);
+			try {
+				int count = 0, read = 0, needed = length;
 
-			int count = 0, read = 0, needed = length;
+				do {
+					count = file_stream.Read (buffer, read, needed);
 
-			do {
-				count = file_stream.Read (buffer, read, needed);
+					read += count;
+					needed -= count;
+				} while (needed > 0 && count != 0);
 
-				read += count;
-				needed -= count;
-			} while (needed > 0 && count != 0);
+				// Return original behavior - copy exact amount of data read
+				return new ByteVector (buffer, read);
+			} finally {
+				buffer_pool.Return(buffer);
+			}
+		}
 
-			return new ByteVector (buffer, read);
+		/// <summary>
+		///    Asynchronously reads a specified number of bytes at the current seek
+		///    position from the current instance.
+		/// </summary>
+		/// <param name="length">
+		///    A <see cref="int" /> value specifying the number of bytes
+		///    to read.
+		/// </param>
+		/// <returns>
+		///    A <see cref="Task{ByteVector}" /> containing the data
+		///    read from the current instance.
+		/// </returns>
+		/// <remarks>
+		///    <para>This method reads the block of data at the current
+		///    seek position asynchronously. To change the seek position, use <see
+		///    cref="Seek(long,SeekOrigin)" />.</para>
+		/// </remarks>
+		/// <exception cref="ArgumentException">
+		///    <paramref name="length" /> is less than zero.
+		/// </exception>
+		public async Task<ByteVector> ReadBlockAsync (int length)
+		{
+			if (length < 0)
+				throw new ArgumentException ("Length must be non-negative", nameof (length));
+
+			if (length == 0)
+				return [];
+
+			Mode = AccessMode.Read;
+
+			// Use ArrayPool for better memory management
+			byte[] buffer = buffer_pool.Rent(length);
+			try {
+				int totalRead = 0;
+				while (totalRead < length) {
+					int read = await file_stream.ReadAsync(buffer, totalRead, length - totalRead);
+					if (read == 0) break; // End of stream
+					totalRead += read;
+				}
+
+				// Return original behavior - copy exact amount of data read
+				return new ByteVector (buffer, totalRead);
+			} finally {
+				buffer_pool.Return(buffer);
+			}
 		}
 
 		/// <summary>
@@ -836,7 +899,7 @@ namespace TagLib
 			// Start the search at the offset.
 
 			long buffer_offset = Length - startPosition;
-			int read_size = buffer_size;
+			int read_size;
 
 			read_size = (int)Math.Min (buffer_offset, buffer_size);
 			buffer_offset -= read_size;
@@ -1025,23 +1088,29 @@ namespace TagLib
 			Mode = AccessMode.Write;
 
 			int buffer_length = buffer_size;
-
 			long read_position = start + length;
 			long write_position = start;
 
-			ByteVector buffer = (byte)1;
+			// Use ArrayPool for better performance
+			byte[] pooled_buffer = buffer_pool.Rent(buffer_length);
+			try {
+				int bytes_read;
+				do {
+					file_stream.Position = read_position;
+					bytes_read = file_stream.Read(pooled_buffer, 0, buffer_length);
+					read_position += bytes_read;
 
-			while (buffer.Count != 0) {
-				file_stream.Position = read_position;
-				buffer = ReadBlock (buffer_length);
-				read_position += buffer.Count;
+					if (bytes_read > 0) {
+						file_stream.Position = write_position;
+						file_stream.Write(pooled_buffer, 0, bytes_read);
+						write_position += bytes_read;
+					}
+				} while (bytes_read > 0);
 
-				file_stream.Position = write_position;
-				WriteBlock (buffer);
-				write_position += buffer.Count;
+				Truncate (write_position);
+			} finally {
+				buffer_pool.Return(pooled_buffer);
 			}
-
-			Truncate (write_position);
 		}
 
 		/// <summary>
@@ -1107,6 +1176,7 @@ namespace TagLib
 			return Create (path, null, ReadStyle.Average);
 		}
 
+
 		/// <summary>
 		///    Creates a new instance of a <see cref="File" /> subclass
 		///    for a specified file abstraction, guessing the mime-type
@@ -1133,6 +1203,7 @@ namespace TagLib
 		{
 			return Create (abstraction, null, ReadStyle.Average);
 		}
+
 
 		/// <summary>
 		///    Creates a new instance of a <see cref="File" /> subclass
@@ -1253,14 +1324,25 @@ namespace TagLib
 
 		private static string GetMimeType (IFileAbstraction abstraction)
 		{
+			// Use cached extension lookup for better performance
+			var name = abstraction.Name;
+			
+			// Fast path: try cache first
+			if (FileTypes.extension_cache.TryGetValue(name, out string cachedMimeType))
+				return cachedMimeType;
+			
 			string ext = string.Empty;
+			int index = name.LastIndexOf (".") + 1;
 
-			int index = abstraction.Name.LastIndexOf (".") + 1;
+			if (index >= 1 && index < name.Length)
+				ext = name[index..];
 
-			if (index >= 1 && index < abstraction.Name.Length)
-				ext = abstraction.Name.Substring (index, abstraction.Name.Length - index);
-
-			return $"taglib/{ext.ToLower (CultureInfo.InvariantCulture)}";
+			string mimeType = $"taglib/{ext.ToLower (CultureInfo.InvariantCulture)}";
+			
+			// Cache the result for future lookups
+			FileTypes.extension_cache.TryAdd(name, mimeType);
+			
+			return mimeType;
 		}
 
 		/// <summary>
@@ -1313,7 +1395,7 @@ namespace TagLib
 			var file_type = FileTypes.AvailableTypes[mimetype];
 
 			try {
-				var file = (File)Activator.CreateInstance (file_type, new object[] { abstraction, propertiesStyle });
+				var file = (File)Activator.CreateInstance (file_type, [abstraction, propertiesStyle]);
 
 				file.MimeType = mimetype;
 				return file;
@@ -1475,7 +1557,8 @@ namespace TagLib
 			}
 			write_position += size;
 
-			buffer = new byte[about_to_overwrite.Length];
+			// Use ArrayPool instead of allocating new array
+			buffer = buffer_pool.Rent(about_to_overwrite.Length);
 			Array.Copy (about_to_overwrite, 0, buffer, 0,
 				about_to_overwrite.Length);
 
@@ -1513,6 +1596,9 @@ namespace TagLib
 
 				buffer_length = bytes_read;
 			}
+			
+			// Return the rented buffer to the pool
+			buffer_pool.Return(buffer);
 		}
 
 		/// <summary>
@@ -1566,8 +1652,7 @@ namespace TagLib
 			/// </exception>
 			public LocalFileAbstraction (string path)
 			{
-				if (path == null)
-					throw new ArgumentNullException (nameof (path));
+				ArgumentNullException.ThrowIfNull(path);
 
 				name = path;
 			}

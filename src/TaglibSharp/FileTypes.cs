@@ -24,6 +24,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 
 namespace TagLib
 {
@@ -46,6 +47,11 @@ namespace TagLib
 		///    cref="File" /> subclasses that support them.
 		/// </summary>
 		static Dictionary<string, Type> file_types;
+		
+		/// <summary>
+		///    Cache for extension-to-mimetype lookups to improve performance.
+		/// </summary>
+		internal static readonly ConcurrentDictionary<string, string> extension_cache = new();
 
 		/// <summary>
 		///    Contains a static array of file types contained in the

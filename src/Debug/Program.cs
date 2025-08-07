@@ -44,12 +44,12 @@ class Program
 			}
 
 			Log ($"  read  : {fpath}");
-			var rfile = TagLib.File.Create (fpath);
+			TagLib.File rfile = TagLib.File.Create (fpath);
 			Log ($"  Type  : {rfile.MimeType}");
 
 			File.Copy (fpath, tpath, true);
 
-			var file = TagLib.File.Create (tpath);
+			TagLib.File file = TagLib.File.Create (tpath);
 			Log ($"  Type  : {file.MimeType}");
 
 			Log ($"  rboy1 test start  : {file.MimeType}");
@@ -73,7 +73,7 @@ class Program
 			file.Save ();
 
 			Log ($"  rboy1 test read  : {file.MimeType}");
-			var tagFile = TagLib.File.Create (tpath);
+			TagLib.File tagFile = TagLib.File.Create (tpath);
 
 			Log ($"  rboy1 test end  : {file.MimeType}");
 
